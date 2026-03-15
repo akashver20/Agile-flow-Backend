@@ -225,7 +225,7 @@ exports.updateProject = async (req, res) => {
     let conn;
     try {
         const { id } = req.params;
-        const { name, description } = req.body;
+        const { name, description, stages = [] } = req.body;
 
         if (!name || !name.trim()) {
             return res.status(400).json({
@@ -235,6 +235,7 @@ exports.updateProject = async (req, res) => {
         }
 
         conn = await pool.getConnection();
+        await conn.beginTransaction();
 
         // Check if user is project creator or admin member
         const access = await conn.query(
@@ -245,13 +246,14 @@ exports.updateProject = async (req, res) => {
         );
 
         if (access.length === 0) {
+            await conn.rollback();
             return res.status(403).json({
                 status: "error",
                 message: "Access denied. Only project admins can update projects."
             });
         }
 
-        // Update project
+        // Update project details
         await conn.query(
             `UPDATE projects 
        SET name = ?, description = ?
@@ -259,9 +261,71 @@ exports.updateProject = async (req, res) => {
             [name.trim(), description || null, id]
         );
 
-        // Fetch updated project
+        // --- Stage Synchronization ---
+        if (stages.length > 0) {
+            // 1. Get existing stages
+            const existingStages = await conn.query(
+                `SELECT id FROM stages WHERE project_id = ?`,
+                [id]
+            );
+            const existingStageIds = existingStages.map(s => Number(s.id));
+            const providedStageIds = stages.filter(s => s.id).map(s => Number(s.id));
+
+            console.log(`Syncing project ${id}: Existing IDs [${existingStageIds}], Provided IDs [${providedStageIds}]`);
+
+            // 2. Identify stages to delete
+            const stagesToDelete = existingStageIds.filter(eid => !providedStageIds.includes(eid));
+
+            for (const stageId of stagesToDelete) {
+                // Check if stage has tickets
+                const ticketCount = await conn.query(
+                    `SELECT COUNT(*) as count FROM tickets WHERE stage_id = ?`,
+                    [stageId]
+                );
+
+                if (ticketCount[0].count > 0) {
+                    await conn.rollback();
+                    return res.status(400).json({
+                        status: "error",
+                        message: `Cannot delete stage (ID: ${stageId}) because it contains tickets. Please move or delete the tickets first.`
+                    });
+                }
+
+                // Delete the empty stage
+                await conn.query(`DELETE FROM stages WHERE id = ?`, [stageId]);
+            }
+
+            // 3. Update or Insert stages
+            for (let i = 0; i < stages.length; i++) {
+                const stage = stages[i];
+                const stageName = stage.name.trim();
+
+                if (stage.id) {
+                    // Update existing stage
+                    await conn.query(
+                        `UPDATE stages SET name = ?, position = ? WHERE id = ? AND project_id = ?`,
+                        [stageName, i, stage.id, id]
+                    );
+                } else {
+                    // Insert new stage
+                    await conn.query(
+                        `INSERT INTO stages (project_id, name, position) VALUES (?, ?, ?)`,
+                        [id, stageName, i]
+                    );
+                }
+            }
+        }
+
+        await conn.commit();
+
+        // Fetch updated project with stages
         const updated = await conn.query(
             `SELECT * FROM projects WHERE id = ?`,
+            [id]
+        );
+
+        const updatedStages = await conn.query(
+            `SELECT id, name, position FROM stages WHERE project_id = ? ORDER BY position`,
             [id]
         );
 
@@ -273,11 +337,17 @@ exports.updateProject = async (req, res) => {
                 description: updated[0].description,
                 createdBy: updated[0].created_by,
                 createdAt: updated[0].created_at,
-                updatedAt: updated[0].updated_at
+                updatedAt: updated[0].updated_at,
+                stages: updatedStages.map(s => ({
+                    id: s.id,
+                    name: s.name,
+                    position: s.position
+                }))
             }
         });
 
     } catch (error) {
+        if (conn) await conn.rollback();
         console.error("Update project error:", error);
         res.status(500).json({
             status: "error",
