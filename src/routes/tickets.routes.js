@@ -5,7 +5,9 @@ const {
     getTicket,
     createTicket,
     updateTicket,
-    deleteTicket
+    deleteTicket,
+    getTicketActivities,
+    addTicketComment
 } = require("../controllers/tickets.controller");
 const authMiddleware = require("../middlewares/auth.middleware");
 
@@ -20,5 +22,7 @@ router.post("/projects/:projectId/tickets", createTicket);
 router.get("/:id", getTicket);
 router.put("/:id", updateTicket);
 router.delete("/:id", deleteTicket);
+router.get("/:id/activities", getTicketActivities);
+router.post("/:id/activities/comments", addTicketComment);
 
 module.exports = router;
